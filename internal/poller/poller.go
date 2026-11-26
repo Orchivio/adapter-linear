@@ -148,9 +148,13 @@ func (p *Poller) fetch(ctx context.Context, c *linear.Client, org string, teams 
 
 	// ponytail: unverified against live Linear, so isolated: a failure is logged and skipped. It does not
 	// move cursors, so an unassignment missed while it fails is lost to polling (webhooks still carry it).
-	subscribed, _, err := c.SubscribedSince(ctx, teams, from.assigned.Add(-overlap))
+	subscribed, subscribedTruncated, err := c.SubscribedSince(ctx, teams, from.assigned.Add(-overlap))
 	if err != nil {
 		p.log.Warn("unassign lookup failed", "organization", org, "err", err)
+	}
+	if subscribedTruncated {
+		// the cursor follows assignments, so older unassignments may be missed
+		p.log.Warn("unassign lookup page cap reached, older unassignments skipped", "organization", org)
 	}
 
 	// Filter against the unchanged snapshot: Linear returns newest first.

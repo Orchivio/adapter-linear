@@ -147,6 +147,20 @@ func TestLinearWebhookUnassign(t *testing.T) {
 	}
 }
 
+func TestLinearWebhookSkipsUnassignByBot(t *testing.T) {
+	ended := hookNow.Add(-time.Second).Format(time.RFC3339)
+	issue := `{"id":"i1","identifier":"ORC-1","updatedAt":"` + ended + `","team":{"key":"ORC"},"history":{"nodes":[
+	 {"createdAt":"` + ended + `","actor":{"id":"bot","name":"orchivio"},"fromDelegate":{"id":"bot"},"toDelegate":null},
+	 {"createdAt":"` + hookNow.Add(-30*time.Second).Format(time.RFC3339) + `","actor":{"id":"pm","email":"pm@x","name":"PM"},"toDelegate":{"id":"bot"}}]}}`
+	body := hookBody("Issue", "update", hookNow, `{"delegateId":"bot"}`)
+
+	resp, err := hookFake(t, issue, 0).HandleWebhook(context.Background(), hookRequest("whsec", sign("whsec", body), body))
+
+	if err != nil || len(resp.GetEvents()) != 0 {
+		t.Fatalf("bot handing the issue back: resp=%v err=%v; want no event", resp, err)
+	}
+}
+
 func TestLinearWebhookGoneEntityIsEmpty(t *testing.T) {
 	srv := hookFake(t, "", http.StatusNotFound)
 	for _, body := range []string{hookBody("Comment", "create", hookNow, `{}`), hookBody("Issue", "create", hookNow, `{}`)} {
