@@ -112,6 +112,59 @@ func TestLinearWebhookSameExternalIDAsPoll(t *testing.T) {
 	}
 }
 
+// hookFake serves a fixed issue/comment lookup; status 0 answers the payload.
+func hookFake(t *testing.T, issue string, lookupStatus int) *Server {
+	lin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Query string }
+		json.NewDecoder(r.Body).Decode(&req)
+		switch {
+		case strings.Contains(req.Query, "viewer"):
+			w.Write([]byte(`{"data":{"viewer":{"id":"bot","displayName":"orchivio"}}}`))
+		case lookupStatus == http.StatusNotFound && strings.Contains(req.Query, "comment("):
+			w.Write([]byte(`{"data":{"comment":null}}`))
+		case lookupStatus == http.StatusNotFound:
+			w.Write([]byte(`{"data":{"issue":null}}`))
+		default:
+			w.Write([]byte(`{"data":{"issue":` + issue + `}}`))
+		}
+	}))
+	t.Cleanup(lin.Close)
+	srv := newServer(lin.URL, NewHub(), func() time.Time { return hookNow })
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestLinearWebhookUnassign(t *testing.T) {
+	ended := hookNow.Add(-time.Second).Format(time.RFC3339)
+	issue := `{"id":"i1","identifier":"ORC-1","updatedAt":"` + ended + `","team":{"key":"ORC"},"history":{"nodes":[
+	 {"createdAt":"` + ended + `","actor":{"id":"pm","email":"pm@x","name":"PM"},"fromDelegate":{"id":"bot"},"toDelegate":null},
+	 {"createdAt":"` + hookNow.Add(-30*time.Second).Format(time.RFC3339) + `","actor":{"id":"pm","email":"pm@x","name":"PM"},"toDelegate":{"id":"bot"}}]}}`
+	body := hookBody("Issue", "update", hookNow, `{"delegateId":"bot"}`)
+	resp, err := hookFake(t, issue, 0).HandleWebhook(context.Background(), hookRequest("whsec", sign("whsec", body), body))
+	if err != nil || len(resp.GetEvents()) != 1 || resp.GetEvents()[0].Kind != pluginv1.TrackerEvent_UNASSIGNED ||
+		resp.GetEvents()[0].ExternalId != "unassign:i1:"+hookNow.Add(-time.Second).Format(time.RFC3339Nano) {
+		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+}
+
+func TestLinearWebhookGoneEntityIsEmpty(t *testing.T) {
+	srv := hookFake(t, "", http.StatusNotFound)
+	for _, body := range []string{hookBody("Comment", "create", hookNow, `{}`), hookBody("Issue", "create", hookNow, `{}`)} {
+		resp, err := srv.HandleWebhook(context.Background(), hookRequest("whsec", sign("whsec", body), body))
+		if err != nil || len(resp.GetEvents()) != 0 {
+			t.Fatalf("resp=%v err=%v", resp, err)
+		}
+	}
+}
+
+func TestLinearWebhookOtherOrganizationIsEmpty(t *testing.T) {
+	body := strings.Replace(hookBody("Comment", "create", hookNow, `{}`), `"org-1"`, `"org-2"`, 1)
+	resp, err := hookServer(t).HandleWebhook(context.Background(), hookRequest("whsec", sign("whsec", body), body))
+	if err != nil || len(resp.GetEvents()) != 0 || resp.GetExternalId() != "org-1" {
+		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+}
+
 func TestLinearWebhookIgnoresUnrelatedIssueUpdate(t *testing.T) {
 	body := hookBody("Issue", "update", hookNow, `{"title":"old"}`)
 	resp, err := hookServer(t).HandleWebhook(context.Background(), hookRequest("whsec", sign("whsec", body), body))

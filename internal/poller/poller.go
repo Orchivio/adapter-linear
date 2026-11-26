@@ -146,6 +146,13 @@ func (p *Poller) fetch(ctx context.Context, c *linear.Client, org string, teams 
 		return nil, nil, err
 	}
 
+	// ponytail: unverified against live Linear, so isolated: a failure is logged and skipped. It does not
+	// move cursors, so an unassignment missed while it fails is lost to polling (webhooks still carry it).
+	subscribed, _, err := c.SubscribedSince(ctx, teams, from.assigned.Add(-overlap))
+	if err != nil {
+		p.log.Warn("unassign lookup failed", "organization", org, "err", err)
+	}
+
 	// Filter against the unchanged snapshot: Linear returns newest first.
 	var events []*pluginv1.TrackerEvent
 	var high cursors // newest timestamps seen across all teams
@@ -158,6 +165,18 @@ func (p *Poller) fetch(ctx context.Context, c *linear.Client, org string, teams 
 			continue
 		}
 		if ev := AssignmentEvent(a, viewer, cur.assigned.Add(-overlap)); ev != nil {
+			events = append(events, ev)
+		} else {
+			p.log.Debug("no new assignment entry, skipping", "issue", a.Identifier)
+		}
+	}
+	for _, a := range subscribed {
+		cur, ok := since[a.Team.Key]
+		if !ok {
+			continue
+		}
+		// still-held issues come through the assignment query
+		if ev := AssignmentEvent(a, viewer, cur.assigned.Add(-overlap)); ev != nil && ev.Kind == pluginv1.TrackerEvent_UNASSIGNED {
 			events = append(events, ev)
 		}
 	}
@@ -201,7 +220,7 @@ func CommentEvent(cm linear.Comment, viewer linear.Viewer) *pluginv1.TrackerEven
 // assigns or delegates the issue to the viewer (ASSIGNED) or takes it away
 // (UNASSIGNED). An entry not newer than since is ignored: an issue updated for
 // other reasons must not re-emit an old assignment. UNASSIGNED needs the issue to
-// be neither assigned nor delegated to the viewer anymore.
+// be neither assigned nor delegated to the viewer anymore, and an actor other than the viewer.
 func AssignmentEvent(a linear.Assignment, viewer linear.Viewer, since time.Time) *pluginv1.TrackerEvent {
 	var best *linear.HistoryEntry
 	unassign := false
@@ -217,8 +236,8 @@ func AssignmentEvent(a linear.Assignment, viewer linear.Viewer, since time.Time)
 		// assigned or delegated; the creator is the assigning actor.
 		best = &linear.HistoryEntry{CreatedAt: a.CreatedAt, Actor: a.Creator}
 	}
-	if best == nil || best.Actor == nil || (unassign && heldByViewer(a, viewer)) {
-		slog.Debug("no new assignment entry, skipping", "issue", a.Identifier)
+	// The app user handing an issue back (or still holding it) is no unassignment.
+	if best == nil || best.Actor == nil || (unassign && (heldByViewer(a, viewer) || best.Actor.ID == viewer.ID)) {
 		return nil
 	}
 	kind, prefix := pluginv1.TrackerEvent_ASSIGNED, "assign"

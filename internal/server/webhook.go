@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"sync"
@@ -127,11 +128,17 @@ func (s *Server) HandleWebhook(ctx context.Context, req *pluginv1.HandleWebhookR
 	if err != nil {
 		return nil, err
 	}
+	resp := &pluginv1.TrackerWebhookResponse{ExternalId: cred.OrganizationID}
+	if p.OrganizationID != cred.OrganizationID {
+		return resp, nil // signed for this connection, but about another workspace
+	}
 	ev, err := s.webhookEvent(ctx, s.oauth.Client(cred.AccessToken), p)
+	if errors.Is(err, linear.ErrNotFound) {
+		return resp, nil // deleted since: nothing to report
+	}
 	if err != nil {
 		return nil, grpcError(err)
 	}
-	resp := &pluginv1.TrackerWebhookResponse{ExternalId: p.OrganizationID}
 	if ev != nil {
 		resp.Events = []*pluginv1.TrackerEvent{ev}
 	}

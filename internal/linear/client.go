@@ -121,10 +121,17 @@ const (
 
 	commentFields = `id body createdAt user { id email name displayName } issue { identifier team { key } }`
 
-	// assignedQuery also matches subscribed issues: an issue taken away from the
-	// app user no longer matches assignee/delegate, but it stays subscribed.
 	assignedQuery = `query($teams: [String!], $since: DateTimeOrDuration!, $after: String) {
-  issues(first: 100, after: $after, filter: { or: [{ assignee: { isMe: { eq: true } } }, { delegate: { isMe: { eq: true } } }, { subscribers: { some: { isMe: { eq: true } } } }], updatedAt: { gt: $since }, team: { key: { in: $teams } } }) {
+  issues(first: 100, after: $after, filter: { or: [{ assignee: { isMe: { eq: true } } }, { delegate: { isMe: { eq: true } } }], updatedAt: { gt: $since }, team: { key: { in: $teams } } }) {
+    nodes { id identifier createdAt updatedAt creator { id email name displayName } assignee { id } delegate { id } team { key } history(first: 50) { nodes { createdAt actor { id email name displayName } toAssignee { id } toDelegate { id } } } }
+    pageInfo { hasNextPage endCursor }
+  }
+}`
+
+	// subscribedQuery finds issues taken away from the app user: they no longer
+	// match assignee/delegate, but the app user stays subscribed.
+	subscribedQuery = `query($teams: [String!], $since: DateTimeOrDuration!, $after: String) {
+  issues(first: 100, after: $after, filter: { subscribers: { some: { isMe: { eq: true } } }, updatedAt: { gt: $since }, team: { key: { in: $teams } } }) {
     nodes { ` + assignmentFields + ` }
     pageInfo { hasNextPage endCursor }
   }
@@ -256,6 +263,12 @@ func paginate[T any](ctx context.Context, c *Client, query, field string, vars m
 // truncated reports that the page cap was reached with more results pending.
 func (c *Client) AssignedSince(ctx context.Context, teams []string, since time.Time) ([]Assignment, bool, error) {
 	return paginate[Assignment](ctx, c, assignedQuery, "issues", map[string]any{"teams": teams, "since": since.UTC().Format(time.RFC3339Nano)})
+}
+
+// SubscribedSince returns issues the viewer is subscribed to, updated after since,
+// with from/to history; truncated reports the page cap.
+func (c *Client) SubscribedSince(ctx context.Context, teams []string, since time.Time) ([]Assignment, bool, error) {
+	return paginate[Assignment](ctx, c, subscribedQuery, "issues", map[string]any{"teams": teams, "since": since.UTC().Format(time.RFC3339Nano)})
 }
 
 // CommentsSince returns comments created after since on the given teams.

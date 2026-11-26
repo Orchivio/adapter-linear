@@ -28,6 +28,9 @@ type fake struct {
 	sinces   []string
 	teams    []any
 	hasNext  bool
+	// unassigned answers the subscribers lookup (default []); failSubscribers makes it 500.
+	unassigned      string
+	failSubscribers bool
 }
 
 func (f *fake) client(t *testing.T) *linear.Client {
@@ -59,6 +62,16 @@ func (f *fake) client(t *testing.T) *linear.Client {
 			filtered, _ := json.Marshal(kept)
 			served = string(filtered)
 			w.Write([]byte(`{"data":{"comments":{"nodes":` + served + `,"pageInfo":{"hasNextPage":` + strconv.FormatBool(f.hasNext) + `,"endCursor":"e"}}}}`))
+		case strings.Contains(req.Query, "subscribers"):
+			if f.failSubscribers {
+				http.Error(w, "boom", 500)
+				return
+			}
+			nodes := f.unassigned
+			if nodes == "" {
+				nodes = `[]`
+			}
+			w.Write([]byte(`{"data":{"issues":{"nodes":` + nodes + `,"pageInfo":{"hasNextPage":false}}}}`))
 		case strings.Contains(req.Query, "issues("):
 			w.Write([]byte(`{"data":{"issues":{"nodes":` + f.issues + `,"pageInfo":{"hasNextPage":false}}}}`))
 		default:
@@ -372,7 +385,7 @@ func TestCursorsAreSeparatedPerWorkspace(t *testing.T) {
 
 func TestLinearUnassignEvent(t *testing.T) {
 	ended := t0.Add(2 * time.Second)
-	f := &fake{comments: `[]`, issues: `[{"id":"i1","identifier":"ORC-1","updatedAt":"` + ended.Format(time.RFC3339) + `","team":{"key":"ORC"},"assignee":{"id":"pm"},"history":{"nodes":[
+	f := &fake{comments: `[]`, issues: `[]`, unassigned: `[{"id":"i1","identifier":"ORC-1","updatedAt":"` + ended.Format(time.RFC3339) + `","team":{"key":"ORC"},"assignee":{"id":"pm"},"history":{"nodes":[
 	 {"createdAt":"` + ended.Format(time.RFC3339) + `","actor":{"id":"pm","email":"pm@x","name":"PM"},"fromDelegate":{"id":"bot"},"toDelegate":null},
 	 {"createdAt":"` + t0.Add(time.Second).Format(time.RFC3339) + `","actor":{"id":"pm","email":"pm@x","name":"PM"},"toDelegate":{"id":"bot"}}]}}]`}
 	evs, err := New(at(t0), time.Hour).Poll(context.Background(), f.client(t), org1, orc)
@@ -387,10 +400,27 @@ func TestLinearUnassignEvent(t *testing.T) {
 }
 
 func TestPollAssigneeChangeWhileStillDelegatedIsNoUnassign(t *testing.T) {
-	f := &fake{comments: `[]`, issues: `[{"id":"i1","identifier":"ORC-1","updatedAt":"` + t0.Add(time.Minute).Format(time.RFC3339) + `","team":{"key":"ORC"},"delegate":{"id":"bot"},"history":{"nodes":[
+	f := &fake{comments: `[]`, issues: `[]`, unassigned: `[{"id":"i1","identifier":"ORC-1","updatedAt":"` + t0.Add(time.Minute).Format(time.RFC3339) + `","team":{"key":"ORC"},"delegate":{"id":"bot"},"history":{"nodes":[
 	 {"createdAt":"` + t0.Add(time.Second).Format(time.RFC3339) + `","actor":{"id":"pm","email":"pm@x","name":"PM"},"fromAssignee":{"id":"bot"},"toAssignee":{"id":"pm"}}]}}]`}
 	evs, _ := New(at(t0), time.Hour).Poll(context.Background(), f.client(t), org1, orc)
 	if len(evs) != 0 {
 		t.Fatalf("evs=%v", evs)
+	}
+}
+
+func TestPollUnassignLookupFailureKeepsAssignments(t *testing.T) {
+	f := &fake{comments: `[]`, failSubscribers: true, issues: `[` + assignedIssue("1", t0.Add(time.Minute)) + `]`}
+	evs, err := New(at(t0), time.Hour).Poll(context.Background(), f.client(t), org1, orc)
+	if err != nil || len(evs) != 1 || evs[0].Kind != pluginv1.TrackerEvent_ASSIGNED {
+		t.Fatalf("evs=%v err=%v", evs, err)
+	}
+}
+
+func TestPollUnassignByBotItselfIsSkipped(t *testing.T) {
+	f := &fake{comments: `[]`, issues: `[]`, unassigned: `[{"id":"i1","identifier":"ORC-1","updatedAt":"` + t0.Add(time.Minute).Format(time.RFC3339) + `","team":{"key":"ORC"},"history":{"nodes":[
+	 {"createdAt":"` + t0.Add(time.Second).Format(time.RFC3339) + `","actor":{"id":"bot","email":"bot@x","name":"Bot"},"fromDelegate":{"id":"bot"},"toDelegate":null}]}}]`}
+	evs, err := New(at(t0), time.Hour).Poll(context.Background(), f.client(t), org1, orc)
+	if err != nil || len(evs) != 0 {
+		t.Fatalf("evs=%v err=%v", evs, err)
 	}
 }
