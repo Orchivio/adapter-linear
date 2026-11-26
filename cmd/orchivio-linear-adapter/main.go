@@ -20,7 +20,10 @@ import (
 	"github.com/orchivio/adapter-linear/internal/server"
 )
 
-const shutdownTimeout = 10 * time.Second
+const (
+	shutdownTimeout = 10 * time.Second
+	defaultGRPCAddr = "127.0.0.1:7101"
+)
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
@@ -77,7 +80,7 @@ func run() error {
 	defer stop()
 
 	hub := server.NewHub()
-	lis, err := net.Listen("tcp", env("ORCHIVIO_GRPC_ADDR", "127.0.0.1:7101"))
+	lis, err := net.Listen("tcp", env("ORCHIVIO_GRPC_ADDR", defaultGRPCAddr))
 	if err != nil {
 		return err
 	}
