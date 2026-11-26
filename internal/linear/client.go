@@ -64,13 +64,17 @@ type User struct {
 type HistoryEntry struct {
 	CreatedAt  time.Time `json:"createdAt"`
 	Actor      *User     `json:"actor"`
-	ToAssignee *struct {
-		ID string `json:"id"`
-	} `json:"toAssignee"`
+	ToAssignee *Ref      `json:"toAssignee"`
 	// ToDelegate is set when an issue is delegated to an app user.
-	ToDelegate *struct {
-		ID string `json:"id"`
-	} `json:"toDelegate"`
+	ToDelegate *Ref `json:"toDelegate"`
+	// FromAssignee and FromDelegate name who held the issue before this change.
+	FromAssignee *Ref `json:"fromAssignee"`
+	FromDelegate *Ref `json:"fromDelegate"`
+}
+
+// Ref is a bare entity reference.
+type Ref struct {
+	ID string `json:"id"`
 }
 
 type Assignment struct {
@@ -79,13 +83,9 @@ type Assignment struct {
 	CreatedAt  time.Time `json:"createdAt"`
 	UpdatedAt  time.Time `json:"updatedAt"`
 	Creator    *User     `json:"creator"`
-	Assignee   *struct {
-		ID string `json:"id"`
-	} `json:"assignee"`
-	Delegate *struct {
-		ID string `json:"id"`
-	} `json:"delegate"`
-	Team struct {
+	Assignee   *Ref      `json:"assignee"`
+	Delegate   *Ref      `json:"delegate"`
+	Team       struct {
 		Key string `json:"key"`
 	} `json:"team"`
 	History struct {
@@ -117,19 +117,29 @@ type Issue struct {
 const (
 	viewerQuery = `query { viewer { id name displayName email } }`
 
+	assignmentFields = `id identifier createdAt updatedAt creator { id email name displayName } assignee { id } delegate { id } team { key } history(first: 50) { nodes { createdAt actor { id email name displayName } toAssignee { id } toDelegate { id } fromAssignee { id } fromDelegate { id } } }`
+
+	commentFields = `id body createdAt user { id email name displayName } issue { identifier team { key } }`
+
+	// assignedQuery also matches subscribed issues: an issue taken away from the
+	// app user no longer matches assignee/delegate, but it stays subscribed.
 	assignedQuery = `query($teams: [String!], $since: DateTimeOrDuration!, $after: String) {
-  issues(first: 100, after: $after, filter: { or: [{ assignee: { isMe: { eq: true } } }, { delegate: { isMe: { eq: true } } }], updatedAt: { gt: $since }, team: { key: { in: $teams } } }) {
-    nodes { id identifier createdAt updatedAt creator { id email name displayName } assignee { id } delegate { id } team { key } history(first: 50) { nodes { createdAt actor { id email name displayName } toAssignee { id } toDelegate { id } } } }
+  issues(first: 100, after: $after, filter: { or: [{ assignee: { isMe: { eq: true } } }, { delegate: { isMe: { eq: true } } }, { subscribers: { some: { isMe: { eq: true } } } }], updatedAt: { gt: $since }, team: { key: { in: $teams } } }) {
+    nodes { ` + assignmentFields + ` }
     pageInfo { hasNextPage endCursor }
   }
 }`
 
 	commentsQuery = `query($teams: [String!], $since: DateTimeOrDuration!, $after: String) {
   comments(first: 100, after: $after, filter: { createdAt: { gt: $since }, issue: { team: { key: { in: $teams } } } }) {
-    nodes { id body createdAt user { id email name displayName } issue { identifier team { key } } }
+    nodes { ` + commentFields + ` }
     pageInfo { hasNextPage endCursor }
   }
 }`
+
+	assignmentQuery = `query($id: String!) { issue(id: $id) { ` + assignmentFields + ` } }`
+
+	commentQuery = `query($id: String!) { comment(id: $id) { ` + commentFields + ` } }`
 
 	issueQuery = `query($ref: String!) { issue(id: $ref) { id identifier title description url labels { nodes { name } } } }`
 
@@ -252,6 +262,34 @@ func (c *Client) AssignedSince(ctx context.Context, teams []string, since time.T
 // truncated reports that the page cap was reached with more results pending.
 func (c *Client) CommentsSince(ctx context.Context, teams []string, since time.Time) ([]Comment, bool, error) {
 	return paginate[Comment](ctx, c, commentsQuery, "comments", map[string]any{"teams": teams, "since": since.UTC().Format(time.RFC3339Nano)})
+}
+
+// AssignmentByID reads one issue with the fields AssignedSince returns.
+func (c *Client) AssignmentByID(ctx context.Context, id string) (Assignment, error) {
+	var d struct {
+		Issue *Assignment `json:"issue"`
+	}
+	if err := c.do(ctx, assignmentQuery, map[string]any{"id": id}, &d); err != nil {
+		return Assignment{}, err
+	}
+	if d.Issue == nil {
+		return Assignment{}, fmt.Errorf("%w: issue %q", ErrNotFound, id)
+	}
+	return *d.Issue, nil
+}
+
+// CommentByID reads one comment with the fields CommentsSince returns.
+func (c *Client) CommentByID(ctx context.Context, id string) (Comment, error) {
+	var d struct {
+		Comment *Comment `json:"comment"`
+	}
+	if err := c.do(ctx, commentQuery, map[string]any{"id": id}, &d); err != nil {
+		return Comment{}, err
+	}
+	if d.Comment == nil {
+		return Comment{}, fmt.Errorf("%w: comment %q", ErrNotFound, id)
+	}
+	return *d.Comment, nil
 }
 
 type issueNode struct {

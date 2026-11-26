@@ -83,7 +83,7 @@ func run() error {
 	}
 	// ponytail: insecure gRPC, bind localhost; mTLS before remote workers.
 	grpcServer := grpc.NewServer()
-	adapter := server.New(oauth, hub, interval, webhookSecret != "")
+	adapter := server.New(oauth, hub, interval)
 	pluginv1.RegisterTrackerAdapterServer(grpcServer, adapter)
 	httpServer := &http.Server{Addr: env("ORCHIVIO_WEBHOOK_ADDR", ":7102"), Handler: server.WebhookHandler(webhookSecret, hub), ReadHeaderTimeout: 10 * time.Second}
 

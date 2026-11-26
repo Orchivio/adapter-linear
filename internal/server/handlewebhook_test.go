@@ -1,0 +1,156 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	pluginv1 "github.com/orchivio/orchestrator/contract/gen/orchivio/plugin/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/orchivio/adapter-linear/internal/poller"
+)
+
+var hookNow = time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+
+// hookIssue is delegated to the bot at hookNow-1s; hookComment mentions it.
+var (
+	hookIssue = `{"id":"i1","identifier":"ORC-1","createdAt":"2026-01-01T00:00:00Z","updatedAt":"` + hookNow.Add(-time.Second).Format(time.RFC3339) +
+		`","team":{"key":"ORC"},"delegate":{"id":"bot"},"history":{"nodes":[{"createdAt":"` + hookNow.Add(-time.Second).Format(time.RFC3339) +
+		`","actor":{"id":"pm","email":"pm@x","name":"PM"},"toDelegate":{"id":"bot"}}]}}`
+	hookComment = `{"id":"c1","body":"@orchivio go","createdAt":"` + hookNow.Add(-time.Second).Format(time.RFC3339) +
+		`","user":{"id":"u1","email":"u@x","name":"U","displayName":"u"},"issue":{"identifier":"ORC-1","team":{"key":"ORC"}}}`
+)
+
+// hookServer fakes Linear GraphQL for both the poller and webhook lookups.
+func hookServer(t *testing.T) *Server {
+	lin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Query string }
+		json.NewDecoder(r.Body).Decode(&req)
+		switch {
+		case strings.Contains(req.Query, "viewer"):
+			w.Write([]byte(`{"data":{"viewer":{"id":"bot","displayName":"orchivio"}}}`))
+		case strings.Contains(req.Query, "issues("):
+			w.Write([]byte(`{"data":{"issues":{"nodes":[` + hookIssue + `],"pageInfo":{"hasNextPage":false}}}}`))
+		case strings.Contains(req.Query, "comments("):
+			w.Write([]byte(`{"data":{"comments":{"nodes":[` + hookComment + `],"pageInfo":{"hasNextPage":false}}}}`))
+		case strings.Contains(req.Query, "issue("):
+			w.Write([]byte(`{"data":{"issue":` + hookIssue + `}}`))
+		case strings.Contains(req.Query, "comment("):
+			w.Write([]byte(`{"data":{"comment":` + hookComment + `}}`))
+		default:
+			http.Error(w, "unexpected", http.StatusInternalServerError)
+		}
+	}))
+	t.Cleanup(lin.Close)
+	srv := newServer(lin.URL, NewHub(), func() time.Time { return hookNow })
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func hookBody(typ, action string, at time.Time, updatedFrom string) string {
+	return `{"type":"` + typ + `","action":"` + action + `","organizationId":"org-1","createdAt":"` + hookNow.Add(-time.Second).Format(time.RFC3339) +
+		`","webhookTimestamp":` + strconv.FormatInt(at.UnixMilli(), 10) + `,"data":{"id":"x"},"updatedFrom":` + updatedFrom + `}`
+}
+
+func hookRequest(secret, sig, body string) *pluginv1.HandleWebhookRequest {
+	return &pluginv1.HandleWebhookRequest{Credential: cred("at-1", "org-1"), Secret: secret, Body: []byte(body), Headers: map[string]string{"linear-signature": sig}}
+}
+
+func TestLinearWebhookSignature(t *testing.T) {
+	srv := hookServer(t)
+	valid := hookBody("Comment", "create", hookNow.Add(-30*time.Second), `{}`)
+	resp, err := srv.HandleWebhook(context.Background(), hookRequest("whsec", sign("whsec", valid), valid))
+	if err != nil || len(resp.GetEvents()) != 1 || resp.GetExternalId() != "org-1" {
+		t.Fatalf("valid: resp=%v err=%v", resp, err)
+	}
+	stale := hookBody("Comment", "create", hookNow.Add(-61*time.Second), `{}`)
+	future := hookBody("Comment", "create", hookNow.Add(61*time.Second), `{}`)
+	cases := map[string]*pluginv1.HandleWebhookRequest{
+		"wrong secret": hookRequest("whsec", sign("other", valid), valid),
+		"not hex":      hookRequest("whsec", "zz", valid),
+		"no secret":    hookRequest("", sign("", valid), valid),
+		"stale":        hookRequest("whsec", sign("whsec", stale), stale),
+		"future":       hookRequest("whsec", sign("whsec", future), future),
+	}
+	for name, req := range cases {
+		_, err := srv.HandleWebhook(context.Background(), req)
+		if status.Code(err) != codes.Unauthenticated || strings.Contains(err.Error(), "whsec") {
+			t.Errorf("%s: err=%v", name, err)
+		}
+	}
+}
+
+func TestLinearWebhookSameExternalIDAsPoll(t *testing.T) {
+	srv := hookServer(t)
+	p := poller.New(func() time.Time { return hookNow.Add(-time.Minute) }, time.Hour)
+	polled, err := p.Poll(context.Background(), srv.oauth.Client("at-1"), "org-1", []string{"ORC"})
+	if err != nil || len(polled) != 2 {
+		t.Fatalf("poll=%v err=%v", polled, err)
+	}
+	var hooked []*pluginv1.TrackerEvent
+	for _, body := range []string{
+		hookBody("Issue", "update", hookNow, `{"delegateId":null}`),
+		hookBody("Comment", "create", hookNow, `{}`),
+	} {
+		resp, err := srv.HandleWebhook(context.Background(), hookRequest("whsec", sign("whsec", body), body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hooked = append(hooked, resp.GetEvents()...)
+	}
+	if len(hooked) != 2 || hooked[0].ExternalId != polled[0].ExternalId || hooked[1].ExternalId != polled[1].ExternalId ||
+		hooked[0].Kind != pluginv1.TrackerEvent_ASSIGNED || !hooked[1].MentionsBot {
+		t.Fatalf("hooked=%v polled=%v", hooked, polled)
+	}
+}
+
+func TestLinearWebhookIgnoresUnrelatedIssueUpdate(t *testing.T) {
+	body := hookBody("Issue", "update", hookNow, `{"title":"old"}`)
+	resp, err := hookServer(t).HandleWebhook(context.Background(), hookRequest("whsec", sign("whsec", body), body))
+	if err != nil || len(resp.GetEvents()) != 0 {
+		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+}
+
+func TestPollIntervalOverride(t *testing.T) {
+	var polls atomic.Int32
+	lin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Query string }
+		json.NewDecoder(r.Body).Decode(&req)
+		switch {
+		case strings.Contains(req.Query, "viewer"):
+			w.Write([]byte(`{"data":{"viewer":{"id":"bot"}}}`))
+		case strings.Contains(req.Query, "issues("):
+			w.Write([]byte(`{"data":{"issues":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}`))
+		default:
+			n := polls.Add(1)
+			w.Write([]byte(`{"data":{"comments":{"nodes":[{"id":"c` + strconv.Itoa(int(n)) + `","body":"hi","createdAt":"2026-01-01T12:01:00Z","user":{"id":"u1"},"issue":{"identifier":"ORC-1","team":{"key":"ORC"}}}],"pageInfo":{"hasNextPage":false}}}}`))
+		}
+	}))
+	defer lin.Close()
+	// default interval is one hour: a second event within the timeout needs the 1 s override
+	srv := newServer(lin.URL, NewHub(), func() time.Time { return time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC) })
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	st := &recvStream{ctx: ctx, got: make(chan *pluginv1.TrackerEvent, 2)}
+	go srv.StreamEvents(&pluginv1.StreamEventsRequest{ProjectKeys: []string{"ORC"}, Credential: cred("at-1", "org-1"), PollIntervalSeconds: 1}, st)
+	for _, want := range []string{"comment:c1", "comment:c2"} {
+		select {
+		case ev := <-st.got:
+			if ev.ExternalId != want {
+				t.Fatalf("got %s, want %s", ev.ExternalId, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("no %s before timeout", want)
+		}
+	}
+}

@@ -23,7 +23,7 @@ import (
 )
 
 func TestStreamWithoutKeysIsInvalidArgument(t *testing.T) {
-	srv := newServer("http://127.0.0.1:0", NewHub(), false, time.Now)
+	srv := newServer("http://127.0.0.1:0", NewHub(), time.Now)
 	defer srv.Close()
 	err := srv.StreamEvents(&pluginv1.StreamEventsRequest{}, &recvStream{ctx: context.Background(), got: make(chan *pluginv1.TrackerEvent, 1)})
 	if status.Code(err) != codes.InvalidArgument {
@@ -42,7 +42,7 @@ func TestCloseEndsOpenStreams(t *testing.T) {
 		w.Write([]byte(`{"data":{"issues":{"nodes":[],"pageInfo":{}},"comments":{"nodes":[],"pageInfo":{}}}}`))
 	}))
 	defer lin.Close()
-	srv := newServer(lin.URL, NewHub(), false, time.Now)
+	srv := newServer(lin.URL, NewHub(), time.Now)
 	done := make(chan error, 1)
 	go func() {
 		done <- srv.StreamEvents(&pluginv1.StreamEventsRequest{ProjectKeys: []string{"ORC"}, Credential: cred("at-1", "org-1")}, &recvStream{ctx: context.Background(), got: make(chan *pluginv1.TrackerEvent, 1)})
@@ -93,7 +93,7 @@ func TestStreamEventsPollsThenNudge(t *testing.T) {
 
 	hub := NewHub()
 	// interval of one hour: only the webhook nudge can trigger the second poll
-	srv := newServer(lin.URL, hub, true, func() time.Time { return t0 })
+	srv := newServer(lin.URL, hub, func() time.Time { return t0 })
 	lis := bufconn.Listen(1 << 20)
 	g := grpc.NewServer()
 	pluginv1.RegisterTrackerAdapterServer(g, srv)
@@ -134,9 +134,9 @@ func TestStreamEventsPollsThenNudge(t *testing.T) {
 }
 
 // newServer points the adapter at a fake Linear serving OAuth and GraphQL.
-func newServer(apiURL string, hub *Hub, webhooks bool, now func() time.Time) *Server {
+func newServer(apiURL string, hub *Hub, now func() time.Time) *Server {
 	oauth := &linear.OAuth{APIURL: apiURL, OAuthURL: "https://linear.example", ClientID: "cid", ClientSecret: "csecret", Now: now}
-	return New(oauth, hub, time.Hour, webhooks)
+	return New(oauth, hub, time.Hour)
 }
 
 func cred(token, org string) *pluginv1.Credential {
@@ -179,7 +179,7 @@ func (f *fakeLinear) server(t *testing.T) *Server {
 		}
 	}))
 	t.Cleanup(lin.Close)
-	srv := newServer(lin.URL, NewHub(), false, func() time.Time { return issued })
+	srv := newServer(lin.URL, NewHub(), func() time.Time { return issued })
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -328,7 +328,7 @@ func TestSetStatusUnauthorizedIsUnauthenticated(t *testing.T) {
 		http.Error(w, "expired", http.StatusUnauthorized)
 	}))
 	defer lin.Close()
-	srv := newServer(lin.URL, NewHub(), false, func() time.Time { return issued })
+	srv := newServer(lin.URL, NewHub(), func() time.Time { return issued })
 	defer srv.Close()
 	_, err := srv.SetStatus(context.Background(), &pluginv1.SetStatusRequest{TicketRef: "ORC-1", Status: "Done", Credential: cred("at-1", "org-1")})
 	if status.Code(err) != codes.Unauthenticated {

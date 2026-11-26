@@ -26,21 +26,20 @@ const refreshAfter = 12 * time.Hour
 // every call carries the tenant's credential.
 type Server struct {
 	pluginv1.UnimplementedTrackerAdapterServer
-	oauth    *linear.OAuth
-	poller   *poller.Poller // process-level cursors per (workspace, team key)
-	ctx      context.Context
-	cancel   context.CancelFunc
-	hub      *Hub
-	webhooks bool
+	oauth  *linear.OAuth
+	poller *poller.Poller // process-level cursors per (workspace, team key)
+	ctx    context.Context
+	cancel context.CancelFunc
+	hub    *Hub
 }
 
-func New(oauth *linear.OAuth, hub *Hub, interval time.Duration, webhooks bool) *Server {
+func New(oauth *linear.OAuth, hub *Hub, interval time.Duration) *Server {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Server{oauth: oauth, poller: poller.New(oauth.Now, interval), ctx: ctx, cancel: cancel, hub: hub, webhooks: webhooks}
+	return &Server{oauth: oauth, poller: poller.New(oauth.Now, interval), ctx: ctx, cancel: cancel, hub: hub}
 }
 
 func (s *Server) GetCapabilities(context.Context, *pluginv1.GetCapabilitiesRequest) (*pluginv1.Capabilities, error) {
-	return &pluginv1.Capabilities{ContractVersion: "plugin.v1", AdapterName: "linear", SupportsWebhooks: s.webhooks, SupportsStatusUpdate: true}, nil
+	return &pluginv1.Capabilities{ContractVersion: "plugin.v1", AdapterName: "linear", SupportsWebhooks: true, SupportsStatusUpdate: true}, nil
 }
 
 func (s *Server) BeginConnect(_ context.Context, req *pluginv1.BeginConnectRequest) (*pluginv1.BeginConnectResponse, error) {
@@ -130,7 +129,8 @@ func (s *Server) StreamEvents(req *pluginv1.StreamEventsRequest, stream pluginv1
 	stop := context.AfterFunc(s.ctx, cancel) // server shutdown ends open streams
 	defer stop()
 	// ponytail: an expired token keeps failing (logged) until the orchestrator reopens the stream with a refreshed credential.
-	err = s.poller.Run(ctx, s.oauth.Client(cred.AccessToken), cred.OrganizationID, teams, nudge, stream.Send)
+	interval := time.Duration(req.GetPollIntervalSeconds()) * time.Second
+	err = s.poller.Run(ctx, s.oauth.Client(cred.AccessToken), cred.OrganizationID, teams, interval, nudge, stream.Send)
 	if ctx.Err() != nil {
 		return nil
 	}

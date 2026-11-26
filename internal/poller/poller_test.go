@@ -181,7 +181,7 @@ func TestRunNudgeTriggersImmediatePoll(t *testing.T) {
 	got := make(chan *pluginv1.TrackerEvent)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go p.Run(ctx, f.client(t), org1, orc, nudge, func(ev *pluginv1.TrackerEvent) error { got <- ev; return nil })
+	go p.Run(ctx, f.client(t), org1, orc, 0, nudge, func(ev *pluginv1.TrackerEvent) error { got <- ev; return nil })
 	<-got // first poll
 	nudge <- struct{}{}
 	<-got // second poll only possible via nudge (interval = 1h)
@@ -191,7 +191,7 @@ func TestRunSendFailureRedeliversOnNextStream(t *testing.T) {
 	f := &fake{issues: `[]`, comments: `[` + comment("c1", "a", "u1", t0.Add(time.Minute)) + `,` + comment("c2", "b", "u1", t0.Add(2*time.Minute)) + `]`}
 	p := New(at(t0), time.Hour)
 	sent := 0
-	err := p.Run(context.Background(), f.client(t), org1, orc, nil, func(*pluginv1.TrackerEvent) error {
+	err := p.Run(context.Background(), f.client(t), org1, orc, 0, nil, func(*pluginv1.TrackerEvent) error {
 		sent++
 		if sent == 2 {
 			return context.Canceled
@@ -204,7 +204,7 @@ func TestRunSendFailureRedeliversOnNextStream(t *testing.T) {
 	var ids []string
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	p.Run(ctx, f.client(t), org1, orc, nil, func(ev *pluginv1.TrackerEvent) error {
+	p.Run(ctx, f.client(t), org1, orc, 0, nil, func(ev *pluginv1.TrackerEvent) error {
 		ids = append(ids, ev.ExternalId)
 		if len(ids) == 2 {
 			cancel()
@@ -367,5 +367,30 @@ func TestCursorsAreSeparatedPerWorkspace(t *testing.T) {
 	p.Poll(context.Background(), f.client(t), org1, res)
 	if want := t0.Add(10*time.Minute - overlap).Format(time.RFC3339Nano); f.sinces[2] != want {
 		t.Fatalf("org-1 since = %s, want %s", f.sinces[2], want)
+	}
+}
+
+func TestLinearUnassignEvent(t *testing.T) {
+	ended := t0.Add(2 * time.Second)
+	f := &fake{comments: `[]`, issues: `[{"id":"i1","identifier":"ORC-1","updatedAt":"` + ended.Format(time.RFC3339) + `","team":{"key":"ORC"},"assignee":{"id":"pm"},"history":{"nodes":[
+	 {"createdAt":"` + ended.Format(time.RFC3339) + `","actor":{"id":"pm","email":"pm@x","name":"PM"},"fromDelegate":{"id":"bot"},"toDelegate":null},
+	 {"createdAt":"` + t0.Add(time.Second).Format(time.RFC3339) + `","actor":{"id":"pm","email":"pm@x","name":"PM"},"toDelegate":{"id":"bot"}}]}}]`}
+	evs, err := New(at(t0), time.Hour).Poll(context.Background(), f.client(t), org1, orc)
+	if err != nil || len(evs) != 1 {
+		t.Fatalf("evs=%v err=%v", evs, err)
+	}
+	ev := evs[0]
+	if ev.Kind != pluginv1.TrackerEvent_UNASSIGNED || ev.TicketRef != "ORC-1" || ev.ProjectKey != "ORC" || ev.Actor.Email != "pm@x" ||
+		ev.ExternalId != "unassign:i1:"+ended.Format(time.RFC3339Nano) {
+		t.Fatalf("ev=%v", ev)
+	}
+}
+
+func TestPollAssigneeChangeWhileStillDelegatedIsNoUnassign(t *testing.T) {
+	f := &fake{comments: `[]`, issues: `[{"id":"i1","identifier":"ORC-1","updatedAt":"` + t0.Add(time.Minute).Format(time.RFC3339) + `","team":{"key":"ORC"},"delegate":{"id":"bot"},"history":{"nodes":[
+	 {"createdAt":"` + t0.Add(time.Second).Format(time.RFC3339) + `","actor":{"id":"pm","email":"pm@x","name":"PM"},"fromAssignee":{"id":"bot"},"toAssignee":{"id":"pm"}}]}}]`}
+	evs, _ := New(at(t0), time.Hour).Poll(context.Background(), f.client(t), org1, orc)
+	if len(evs) != 0 {
+		t.Fatalf("evs=%v", evs)
 	}
 }

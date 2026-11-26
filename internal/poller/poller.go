@@ -157,7 +157,7 @@ func (p *Poller) fetch(ctx context.Context, c *linear.Client, org string, teams 
 		if !ok {
 			continue
 		}
-		if ev := p.assignmentEvent(a, viewer, cur.assigned.Add(-overlap)); ev != nil {
+		if ev := AssignmentEvent(a, viewer, cur.assigned.Add(-overlap)); ev != nil {
 			events = append(events, ev)
 		}
 	}
@@ -169,19 +169,9 @@ func (p *Poller) fetch(ctx context.Context, c *linear.Client, org string, teams 
 		if !ok || !cm.CreatedAt.After(cur.comments.Add(-overlap)) {
 			continue
 		}
-		if cm.User == nil || cm.User.ID == viewer.ID { // bot comments and our own: no loops
-			continue
+		if ev := CommentEvent(cm, viewer); ev != nil {
+			events = append(events, ev)
 		}
-		events = append(events, &pluginv1.TrackerEvent{
-			ExternalId: "comment:" + cm.ID,
-			Kind:       pluginv1.TrackerEvent_COMMENTED,
-			TicketRef:  cm.Issue.Identifier,
-			ProjectKey: cm.Issue.Team.Key,
-			// Username is the Linear handle (displayName) and may be empty; the role identity follows it.
-			Actor:       &pluginv1.Actor{Id: cm.User.ID, Email: cm.User.Email, Name: cm.User.Name, Username: cm.User.DisplayName},
-			Body:        cm.Body,
-			MentionsBot: mentions(cm.Body, viewer),
-		})
 	}
 	if assignedTruncated || commentsTruncated {
 		// ponytail: >500 events per poll re-fetches the same window; raise cap or switch to ascending order
@@ -190,43 +180,80 @@ func (p *Poller) fetch(ctx context.Context, c *linear.Client, org string, teams 
 	return events, advance(since, high, assignedTruncated, commentsTruncated), nil
 }
 
-// assignmentEvent ignores history entries not newer than since: an issue
-// updated for other reasons must not re-emit an old assignment.
-func (p *Poller) assignmentEvent(a linear.Assignment, viewer linear.Viewer, since time.Time) *pluginv1.TrackerEvent {
+// CommentEvent builds the event for a comment; nil for bot comments and our own (no loops).
+func CommentEvent(cm linear.Comment, viewer linear.Viewer) *pluginv1.TrackerEvent {
+	if cm.User == nil || cm.User.ID == viewer.ID {
+		return nil
+	}
+	return &pluginv1.TrackerEvent{
+		ExternalId: "comment:" + cm.ID,
+		Kind:       pluginv1.TrackerEvent_COMMENTED,
+		TicketRef:  cm.Issue.Identifier,
+		ProjectKey: cm.Issue.Team.Key,
+		// Username is the Linear handle (displayName) and may be empty; the role identity follows it.
+		Actor:       actor(cm.User),
+		Body:        cm.Body,
+		MentionsBot: mentions(cm.Body, viewer),
+	}
+}
+
+// AssignmentEvent builds the event for the newest history entry after since that
+// assigns or delegates the issue to the viewer (ASSIGNED) or takes it away
+// (UNASSIGNED). An entry not newer than since is ignored: an issue updated for
+// other reasons must not re-emit an old assignment. UNASSIGNED needs the issue to
+// be neither assigned nor delegated to the viewer anymore.
+func AssignmentEvent(a linear.Assignment, viewer linear.Viewer, since time.Time) *pluginv1.TrackerEvent {
 	var best *linear.HistoryEntry
+	unassign := false
 	for i := range a.History.Nodes {
 		h := &a.History.Nodes[i]
-		if toViewer(h, viewer) && h.CreatedAt.After(since) && (best == nil || h.CreatedAt.After(best.CreatedAt)) {
-			best = h
+		to, from := toViewer(h, viewer), fromViewer(h, viewer)
+		if (to || from) && h.CreatedAt.After(since) && (best == nil || h.CreatedAt.After(best.CreatedAt)) {
+			best, unassign = h, !to
 		}
 	}
-	if best == nil && a.CreatedAt.After(since) && createdForViewer(a, viewer) {
+	if best == nil && a.CreatedAt.After(since) && heldByViewer(a, viewer) {
 		// Linear writes no history entry when an issue is created already
 		// assigned or delegated; the creator is the assigning actor.
 		best = &linear.HistoryEntry{CreatedAt: a.CreatedAt, Actor: a.Creator}
 	}
-	if best == nil || best.Actor == nil {
-		p.log.Debug("no new assignment entry, skipping", "issue", a.Identifier)
+	if best == nil || best.Actor == nil || (unassign && heldByViewer(a, viewer)) {
+		slog.Debug("no new assignment entry, skipping", "issue", a.Identifier)
 		return nil
 	}
+	kind, prefix := pluginv1.TrackerEvent_ASSIGNED, "assign"
+	if unassign {
+		kind, prefix = pluginv1.TrackerEvent_UNASSIGNED, "unassign"
+	}
 	return &pluginv1.TrackerEvent{
-		ExternalId: fmt.Sprintf("assign:%s:%s", a.IssueID, best.CreatedAt.UTC().Format(time.RFC3339Nano)),
-		Kind:       pluginv1.TrackerEvent_ASSIGNED,
+		ExternalId: fmt.Sprintf("%s:%s:%s", prefix, a.IssueID, best.CreatedAt.UTC().Format(time.RFC3339Nano)),
+		Kind:       kind,
 		TicketRef:  a.Identifier,
 		ProjectKey: a.Team.Key,
 		// Username is the Linear handle (displayName) and may be empty; the role identity follows it.
-		Actor: &pluginv1.Actor{Id: best.Actor.ID, Email: best.Actor.Email, Name: best.Actor.Name, Username: best.Actor.DisplayName},
+		Actor: actor(best.Actor),
 	}
+}
+
+func actor(u *linear.User) *pluginv1.Actor {
+	return &pluginv1.Actor{Id: u.ID, Email: u.Email, Name: u.Name, Username: u.DisplayName}
 }
 
 // toViewer reports an assignment or (for app users) a delegation to the viewer.
 func toViewer(h *linear.HistoryEntry, v linear.Viewer) bool {
-	return (h.ToAssignee != nil && h.ToAssignee.ID == v.ID) || (h.ToDelegate != nil && h.ToDelegate.ID == v.ID)
+	return isViewer(h.ToAssignee, v) || isViewer(h.ToDelegate, v)
 }
 
-func createdForViewer(a linear.Assignment, v linear.Viewer) bool {
-	return (a.Assignee != nil && a.Assignee.ID == v.ID) || (a.Delegate != nil && a.Delegate.ID == v.ID)
+// fromViewer reports an assignment or delegation taken away from the viewer.
+func fromViewer(h *linear.HistoryEntry, v linear.Viewer) bool {
+	return isViewer(h.FromAssignee, v) || isViewer(h.FromDelegate, v)
 }
+
+func heldByViewer(a linear.Assignment, v linear.Viewer) bool {
+	return isViewer(a.Assignee, v) || isViewer(a.Delegate, v)
+}
+
+func isViewer(r *linear.Ref, v linear.Viewer) bool { return r != nil && r.ID == v.ID }
 
 // mentions reports an @displayName/@name token (case-insensitive, whole token)
 // or a profile URL /profiles/<displayName> with the same token boundary.
@@ -259,7 +286,11 @@ func hasToken(s, tok string) bool {
 
 // Run polls teams of workspace org with c, sends, then waits for the interval or a nudge. Poll errors are
 // logged and retried on the next tick; it returns on ctx cancel or send error.
-func (p *Poller) Run(ctx context.Context, c *linear.Client, org string, teams []string, nudge <-chan struct{}, send func(*pluginv1.TrackerEvent) error) error {
+// An interval > 0 overrides the poller's default for this stream.
+func (p *Poller) Run(ctx context.Context, c *linear.Client, org string, teams []string, interval time.Duration, nudge <-chan struct{}, send func(*pluginv1.TrackerEvent) error) error {
+	if interval <= 0 {
+		interval = p.interval
+	}
 	for {
 		events, next, err := p.fetch(ctx, c, org, teams)
 		if err != nil {
@@ -274,7 +305,7 @@ func (p *Poller) Run(ctx context.Context, c *linear.Client, org string, teams []
 			}
 		}
 		p.commit(org, next)
-		timer := time.NewTimer(p.interval)
+		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
