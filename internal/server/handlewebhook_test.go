@@ -147,6 +147,38 @@ func TestLinearWebhookUnassign(t *testing.T) {
 	}
 }
 
+// Undelegated shortly after creation by its creator: Linear wrote no history,
+// the payload's updatedFrom still names the bot.
+func TestLinearWebhookUnassignWithoutHistory(t *testing.T) {
+	ended := hookNow.Add(-time.Second).Format(time.RFC3339)
+	issue := `{"id":"i1","identifier":"ORC-1","createdAt":"` + hookNow.Add(-time.Minute).Format(time.RFC3339) + `","updatedAt":"` + ended +
+		`","creator":{"id":"pm","email":"pm@x","name":"PM"},"team":{"key":"ORC"},"delegate":null,"history":{"nodes":[]}}`
+	body := hookBody("Issue", "update", hookNow, `{"delegateId":"bot"}`)
+
+	resp, err := hookFake(t, issue, 0).HandleWebhook(context.Background(), hookRequest("whsec", sign("whsec", body), body))
+
+	if err != nil || len(resp.GetEvents()) != 1 {
+		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+	if ev := resp.GetEvents()[0]; ev.Kind != pluginv1.TrackerEvent_UNASSIGNED || ev.Actor.GetEmail() != "pm@x" ||
+		ev.ExternalId != "unassign:i1:"+hookNow.Add(-time.Second).Format(time.RFC3339Nano) {
+		t.Fatalf("ev=%v", ev)
+	}
+}
+
+// updatedFrom naming someone else is no unassignment of the bot.
+func TestLinearWebhookDelegateChangeFromOtherIsNoUnassign(t *testing.T) {
+	issue := `{"id":"i1","identifier":"ORC-1","createdAt":"` + hookNow.Add(-time.Minute).Format(time.RFC3339) + `","updatedAt":"` + hookNow.Add(-time.Second).Format(time.RFC3339) +
+		`","creator":{"id":"pm","email":"pm@x","name":"PM"},"team":{"key":"ORC"},"delegate":null,"history":{"nodes":[]}}`
+	body := hookBody("Issue", "update", hookNow, `{"delegateId":"other-agent"}`)
+
+	resp, err := hookFake(t, issue, 0).HandleWebhook(context.Background(), hookRequest("whsec", sign("whsec", body), body))
+
+	if err != nil || len(resp.GetEvents()) != 0 {
+		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+}
+
 func TestLinearWebhookSkipsUnassignByBot(t *testing.T) {
 	ended := hookNow.Add(-time.Second).Format(time.RFC3339)
 	issue := `{"id":"i1","identifier":"ORC-1","updatedAt":"` + ended + `","team":{"key":"ORC"},"history":{"nodes":[

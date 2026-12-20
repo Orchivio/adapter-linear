@@ -32,6 +32,11 @@ type Poller struct {
 
 	mu      sync.Mutex
 	cursors map[cursorKey]cursors
+	// createdHeld holds issues whose assignment came from their creation (no
+	// history entry). Linear folds the creator's changes shortly after creation
+	// into the creation, so undelegating them may leave no history either.
+	// ponytail: in memory, lost on restart; entries of issues never undelegated stay
+	createdHeld map[string]bool
 }
 
 // cursorKey separates equal team keys of different workspaces.
@@ -42,7 +47,7 @@ type cursors struct{ assigned, comments time.Time }
 // New creates a poller without cursors; a team key starts at now() when it
 // is first requested for a workspace (no replay of old events).
 func New(now func() time.Time, interval time.Duration) *Poller {
-	return &Poller{now: now, interval: interval, log: slog.Default(), cursors: map[cursorKey]cursors{}}
+	return &Poller{now: now, interval: interval, log: slog.Default(), cursors: map[cursorKey]cursors{}, createdHeld: map[string]bool{}}
 }
 
 // Poll fetches new events for teams of workspace org and commits the cursors immediately.
@@ -169,6 +174,9 @@ func (p *Poller) fetch(ctx context.Context, c *linear.Client, org string, teams 
 			continue
 		}
 		if ev := AssignmentEvent(a, viewer, cur.assigned.Add(-overlap)); ev != nil {
+			if !hasViewerEntry(a, viewer) {
+				p.setCreatedHeld(a.IssueID, true)
+			}
 			events = append(events, ev)
 		} else {
 			p.log.Debug("no new assignment entry, skipping", "issue", a.Identifier)
@@ -180,7 +188,12 @@ func (p *Poller) fetch(ctx context.Context, c *linear.Client, org string, teams 
 			continue
 		}
 		// still-held issues come through the assignment query
-		if ev := AssignmentEvent(a, viewer, cur.assigned.Add(-overlap)); ev != nil && ev.Kind == pluginv1.TrackerEvent_UNASSIGNED {
+		ev := AssignmentEvent(a, viewer, cur.assigned.Add(-overlap))
+		if ev == nil {
+			ev = p.foldedUnassign(a, viewer, cur.assigned.Add(-overlap))
+		}
+		if ev != nil && ev.Kind == pluginv1.TrackerEvent_UNASSIGNED {
+			p.setCreatedHeld(a.IssueID, false)
 			events = append(events, ev)
 		}
 	}
@@ -256,6 +269,58 @@ func AssignmentEvent(a linear.Assignment, viewer linear.Viewer, since time.Time)
 		// Username is the Linear handle (displayName) and may be empty; the role identity follows it.
 		Actor: actor(best.Actor),
 	}
+}
+
+// foldedUnassign is the UNASSIGNED for an issue that was created held by the
+// viewer and is no longer held, without any history entry for either: Linear
+// folded both into the creation.
+func (p *Poller) foldedUnassign(a linear.Assignment, viewer linear.Viewer, since time.Time) *pluginv1.TrackerEvent {
+	p.mu.Lock()
+	held := p.createdHeld[a.IssueID]
+	p.mu.Unlock()
+	if !held || !a.UpdatedAt.After(since) {
+		return nil
+	}
+	return UnassignWithoutHistory(a, viewer)
+}
+
+// UnassignWithoutHistory is the UNASSIGNED for an issue the viewer held and no
+// longer holds, when Linear wrote no history entry for it. That only happens
+// for the creator's own changes shortly after creation, so the creator is the
+// acting user. nil when the issue is still held, has a history entry (that path
+// is AssignmentEvent's) or the viewer created it.
+func UnassignWithoutHistory(a linear.Assignment, viewer linear.Viewer) *pluginv1.TrackerEvent {
+	if heldByViewer(a, viewer) || hasViewerEntry(a, viewer) || a.Creator == nil || a.Creator.ID == viewer.ID {
+		return nil
+	}
+	return &pluginv1.TrackerEvent{
+		ExternalId: fmt.Sprintf("unassign:%s:%s", a.IssueID, a.UpdatedAt.UTC().Format(time.RFC3339Nano)),
+		Kind:       pluginv1.TrackerEvent_UNASSIGNED,
+		TicketRef:  a.Identifier,
+		ProjectKey: a.Team.Key,
+		Actor:      actor(a.Creator),
+	}
+}
+
+func (p *Poller) setCreatedHeld(issueID string, held bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if held {
+		p.createdHeld[issueID] = true
+	} else {
+		delete(p.createdHeld, issueID)
+	}
+}
+
+// hasViewerEntry reports a history entry that assigns or delegates the issue
+// to the viewer or takes it away.
+func hasViewerEntry(a linear.Assignment, v linear.Viewer) bool {
+	for i := range a.History.Nodes {
+		if toViewer(&a.History.Nodes[i], v) || fromViewer(&a.History.Nodes[i], v) {
+			return true
+		}
+	}
+	return false
 }
 
 func actor(u *linear.User) *pluginv1.Actor {

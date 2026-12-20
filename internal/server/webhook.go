@@ -168,7 +168,24 @@ func (s *Server) webhookEvent(ctx context.Context, c *linear.Client, p webhookPa
 	if err != nil {
 		return nil, err
 	}
-	return poller.AssignmentEvent(a, viewer, p.CreatedAt.Add(-webhookLookback)), nil
+	if ev := poller.AssignmentEvent(a, viewer, p.CreatedAt.Add(-webhookLookback)); ev != nil {
+		return ev, nil
+	}
+	if wasViewer(p.UpdatedFrom, viewer.ID, "assigneeId", "delegateId") {
+		return poller.UnassignWithoutHistory(a, viewer), nil
+	}
+	return nil, nil
+}
+
+// wasViewer reports that one of keys held the viewer's id before the update.
+func wasViewer(from map[string]json.RawMessage, viewerID string, keys ...string) bool {
+	for _, k := range keys {
+		var id string
+		if json.Unmarshal(from[k], &id) == nil && id == viewerID {
+			return true
+		}
+	}
+	return false
 }
 
 func hasKey(m map[string]json.RawMessage, keys ...string) bool {

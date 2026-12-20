@@ -424,3 +424,42 @@ func TestPollUnassignByBotItselfIsSkipped(t *testing.T) {
 		t.Fatalf("evs=%v err=%v", evs, err)
 	}
 }
+
+// Linear folds the creator's changes shortly after creation into the creation:
+// an issue created delegated and undelegated minutes later has no history at all.
+func TestPollUndelegatedWithoutHistoryAfterCreatedDelegatedIsUnassign(t *testing.T) {
+	created, ended := t0.Add(time.Second), t0.Add(time.Minute)
+	f := &fake{comments: `[]`, issues: `[{"id":"i1","identifier":"RES-9","createdAt":"` + created.Format(time.RFC3339) + `","updatedAt":"` + created.Format(time.RFC3339) + `","team":{"key":"RES"},
+	 "creator":{"id":"pm","email":"pm@x","name":"PM"},"delegate":{"id":"bot"},"history":{"nodes":[]}}]`}
+	p := New(at(t0), time.Hour)
+	if evs, err := p.Poll(context.Background(), f.client(t), org1, []string{"RES"}); err != nil || len(evs) != 1 || evs[0].Kind != pluginv1.TrackerEvent_ASSIGNED {
+		t.Fatalf("first poll evs=%v err=%v", evs, err)
+	}
+	f.mu.Lock()
+	f.issues = `[]`
+	f.unassigned = `[{"id":"i1","identifier":"RES-9","createdAt":"` + created.Format(time.RFC3339) + `","updatedAt":"` + ended.Format(time.RFC3339) + `","team":{"key":"RES"},
+	 "creator":{"id":"pm","email":"pm@x","name":"PM"},"delegate":null,"history":{"nodes":[]}}]`
+	f.mu.Unlock()
+
+	evs, err := p.Poll(context.Background(), f.client(t), org1, []string{"RES"})
+	if err != nil || len(evs) != 1 {
+		t.Fatalf("evs=%v err=%v", evs, err)
+	}
+	if ev := evs[0]; ev.Kind != pluginv1.TrackerEvent_UNASSIGNED || ev.Actor.Email != "pm@x" || ev.ExternalId != "unassign:i1:"+ended.Format(time.RFC3339Nano) {
+		t.Fatalf("ev=%v", ev)
+	}
+	if again, _ := p.Poll(context.Background(), f.client(t), org1, []string{"RES"}); len(again) != 0 {
+		t.Fatalf("unassign emitted twice: %v", again)
+	}
+}
+
+// A subscribed issue the bot never held (e.g. only mentioned) yields no unassign.
+func TestPollSubscribedNeverHeldWithoutHistoryIsNoUnassign(t *testing.T) {
+	created := t0.Add(time.Second)
+	f := &fake{comments: `[]`, issues: `[]`, unassigned: `[{"id":"i1","identifier":"RES-9","createdAt":"` + created.Format(time.RFC3339) + `","updatedAt":"` + t0.Add(time.Minute).Format(time.RFC3339) + `","team":{"key":"RES"},
+	 "creator":{"id":"pm","email":"pm@x","name":"PM"},"delegate":null,"history":{"nodes":[]}}]`}
+	evs, err := New(at(t0), time.Hour).Poll(context.Background(), f.client(t), org1, []string{"RES"})
+	if err != nil || len(evs) != 0 {
+		t.Fatalf("evs=%v err=%v", evs, err)
+	}
+}
