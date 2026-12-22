@@ -30,16 +30,17 @@ type Server struct {
 	poller *poller.Poller // process-level cursors per (workspace, team key)
 	ctx    context.Context
 	cancel context.CancelFunc
-	hub    *Hub
+	// WebhookSecret is the Linear OAuth app's webhook secret for app-wide deliveries; empty disables them.
+	WebhookSecret string
 }
 
-func New(oauth *linear.OAuth, hub *Hub, interval time.Duration) *Server {
+func New(oauth *linear.OAuth, interval time.Duration) *Server {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Server{oauth: oauth, poller: poller.New(oauth.Now, interval), ctx: ctx, cancel: cancel, hub: hub}
+	return &Server{oauth: oauth, poller: poller.New(oauth.Now, interval), ctx: ctx, cancel: cancel}
 }
 
 func (s *Server) GetCapabilities(context.Context, *pluginv1.GetCapabilitiesRequest) (*pluginv1.Capabilities, error) {
-	return &pluginv1.Capabilities{ContractVersion: "plugin.v1", AdapterName: "linear", SupportsWebhooks: true, SupportsStatusUpdate: true}, nil
+	return &pluginv1.Capabilities{ContractVersion: "plugin.v1", AdapterName: "linear", SupportsConnectionWebhooks: true, SupportsAppWebhooks: s.WebhookSecret != "", SupportsStatusUpdate: true}, nil
 }
 
 func (s *Server) BeginConnect(_ context.Context, req *pluginv1.BeginConnectRequest) (*pluginv1.BeginConnectResponse, error) {
@@ -122,15 +123,13 @@ func (s *Server) StreamEvents(req *pluginv1.StreamEventsRequest, stream pluginv1
 	if err != nil {
 		return err
 	}
-	nudge, unsubscribe := s.hub.Subscribe()
-	defer unsubscribe()
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
 	stop := context.AfterFunc(s.ctx, cancel) // server shutdown ends open streams
 	defer stop()
 	// ponytail: an expired token keeps failing (logged) until the orchestrator reopens the stream with a refreshed credential.
 	interval := time.Duration(req.GetPollIntervalSeconds()) * time.Second
-	err = s.poller.Run(ctx, s.oauth.Client(cred.AccessToken), cred.OrganizationID, teams, interval, nudge, stream.Send)
+	err = s.poller.Run(ctx, s.oauth.Client(cred.AccessToken), cred.OrganizationID, teams, interval, nil, stream.Send)
 	if ctx.Err() != nil {
 		return nil
 	}

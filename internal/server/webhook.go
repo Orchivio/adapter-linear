@@ -7,9 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
-	"net/http"
-	"sync"
 	"time"
 
 	pluginv1 "github.com/orchivio/orchestrator/contract/gen/orchivio/plugin/v1"
@@ -21,69 +18,12 @@ import (
 )
 
 const (
-	maxWebhookBody = 1 << 20
 	// webhookTolerance bounds the age of webhookTimestamp against replays.
 	webhookTolerance = 60 * time.Second
 	// webhookLookback is how far before the webhook's createdAt the issue history
 	// counts; Linear stamps the history entry and the webhook a moment apart.
 	webhookLookback = time.Minute
 )
-
-// Hub fans a nudge out to all active streams.
-type Hub struct {
-	mu   sync.Mutex
-	subs map[chan struct{}]struct{}
-}
-
-func NewHub() *Hub { return &Hub{subs: map[chan struct{}]struct{}{}} }
-
-// Subscribe returns a size-1 channel and its unsubscribe func.
-func (h *Hub) Subscribe() (<-chan struct{}, func()) {
-	ch := make(chan struct{}, 1)
-	h.mu.Lock()
-	h.subs[ch] = struct{}{}
-	h.mu.Unlock()
-	return ch, func() {
-		h.mu.Lock()
-		delete(h.subs, ch)
-		h.mu.Unlock()
-	}
-}
-
-// Nudge wakes every subscriber without blocking.
-func (h *Hub) Nudge() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for ch := range h.subs {
-		select {
-		case ch <- struct{}{}:
-		default:
-		}
-	}
-}
-
-// WebhookHandler serves POST /webhook. An empty secret disables it (404).
-// ponytail: the webhook only nudges polling; the payload is not evaluated.
-func WebhookHandler(secret string, hub *Hub) http.Handler {
-	mux := http.NewServeMux()
-	if secret == "" {
-		return mux // every path 404s: webhooks disabled
-	}
-	mux.HandleFunc("POST /webhook", func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBody))
-		if err != nil {
-			http.Error(w, "bad body", http.StatusRequestEntityTooLarge)
-			return
-		}
-		if !validSignature(secret, r.Header.Get("Linear-Signature"), body) {
-			http.Error(w, "invalid signature", http.StatusUnauthorized)
-			return
-		}
-		hub.Nudge()
-		w.WriteHeader(http.StatusOK)
-	})
-	return mux
-}
 
 // validSignature checks sig, the hex HMAC-SHA256 of body under secret, in constant time.
 func validSignature(secret, sig string, body []byte) bool {
@@ -108,13 +48,23 @@ type webhookPayload struct {
 	} `json:"data"`
 }
 
-// HandleWebhook verifies a Linear webhook with the connection's secret and turns it
-// into the same events (and external ids) the poller emits. The entity is re-read
-// from Linear so filters and ids match polling exactly; the orchestrator dedups.
+// HandleWebhook verifies a Linear webhook and turns it into the same events (and
+// external ids) the poller emits. Three call shapes: per connection (request
+// secret and credential), app-wide step 1 (neither: verified with the app secret,
+// answers organizationId and NeedsCredential, no Linear call) and app-wide step 2
+// (credential only: verified with the app secret, answers the events). The entity
+// is re-read from Linear so filters and ids match polling; the orchestrator dedups.
 // Events of teams the connection does not stream are returned too; the orchestrator
 // routes by project key.
 func (s *Server) HandleWebhook(ctx context.Context, req *pluginv1.HandleWebhookRequest) (*pluginv1.TrackerWebhookResponse, error) {
-	if !validSignature(req.GetSecret(), req.GetHeaders()["linear-signature"], req.GetBody()) {
+	secret := req.GetSecret()
+	if secret == "" {
+		secret = s.WebhookSecret
+	}
+	if secret == "" {
+		return nil, status.Error(codes.FailedPrecondition, "no webhook secret configured")
+	}
+	if !validSignature(secret, req.GetHeaders()["linear-signature"], req.GetBody()) {
 		return nil, status.Error(codes.Unauthenticated, "invalid webhook signature")
 	}
 	var p webhookPayload
@@ -123,6 +73,9 @@ func (s *Server) HandleWebhook(ctx context.Context, req *pluginv1.HandleWebhookR
 	}
 	if age := s.oauth.Now().Sub(time.UnixMilli(p.WebhookTimestamp)); age > webhookTolerance || age < -webhookTolerance {
 		return nil, status.Error(codes.Unauthenticated, "webhook timestamp outside tolerance")
+	}
+	if req.GetSecret() == "" && len(req.GetCredential().GetData()) == 0 {
+		return &pluginv1.TrackerWebhookResponse{ExternalId: p.OrganizationID, NeedsCredential: true}, nil
 	}
 	cred, err := decode(req.GetCredential())
 	if err != nil {

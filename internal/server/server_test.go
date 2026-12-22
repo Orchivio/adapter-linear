@@ -23,7 +23,7 @@ import (
 )
 
 func TestStreamWithoutKeysIsInvalidArgument(t *testing.T) {
-	srv := newServer("http://127.0.0.1:0", NewHub(), time.Now)
+	srv := newServer("http://127.0.0.1:0", time.Now)
 	defer srv.Close()
 	err := srv.StreamEvents(&pluginv1.StreamEventsRequest{}, &recvStream{ctx: context.Background(), got: make(chan *pluginv1.TrackerEvent, 1)})
 	if status.Code(err) != codes.InvalidArgument {
@@ -42,7 +42,7 @@ func TestCloseEndsOpenStreams(t *testing.T) {
 		w.Write([]byte(`{"data":{"issues":{"nodes":[],"pageInfo":{}},"comments":{"nodes":[],"pageInfo":{}}}}`))
 	}))
 	defer lin.Close()
-	srv := newServer(lin.URL, NewHub(), time.Now)
+	srv := newServer(lin.URL, time.Now)
 	done := make(chan error, 1)
 	go func() {
 		done <- srv.StreamEvents(&pluginv1.StreamEventsRequest{ProjectKeys: []string{"ORC"}, Credential: cred("at-1", "org-1")}, &recvStream{ctx: context.Background(), got: make(chan *pluginv1.TrackerEvent, 1)})
@@ -73,7 +73,7 @@ func (s *recvStream) Send(ev *pluginv1.TrackerEvent) error {
 	return nil
 }
 
-func TestStreamEventsPollsThenNudge(t *testing.T) {
+func TestStreamEventsPolls(t *testing.T) {
 	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	polls := 0
 	lin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -91,9 +91,7 @@ func TestStreamEventsPollsThenNudge(t *testing.T) {
 	}))
 	defer lin.Close()
 
-	hub := NewHub()
-	// interval of one hour: only the webhook nudge can trigger the second poll
-	srv := newServer(lin.URL, hub, func() time.Time { return t0 })
+	srv := newServer(lin.URL, func() time.Time { return t0 })
 	lis := bufconn.Listen(1 << 20)
 	g := grpc.NewServer()
 	pluginv1.RegisterTrackerAdapterServer(g, srv)
@@ -108,7 +106,7 @@ func TestStreamEventsPollsThenNudge(t *testing.T) {
 	client := pluginv1.NewTrackerAdapterClient(conn)
 
 	caps, err := client.GetCapabilities(context.Background(), &pluginv1.GetCapabilitiesRequest{})
-	if err != nil || caps.ContractVersion != "plugin.v1" || caps.AdapterName != "linear" || !caps.SupportsWebhooks || caps.SupportsThreads {
+	if err != nil || caps.ContractVersion != "plugin.v1" || caps.AdapterName != "linear" || !caps.SupportsConnectionWebhooks || caps.SupportsAppWebhooks || caps.SupportsThreads {
 		t.Fatalf("caps=%v err=%v", caps, err)
 	}
 
@@ -122,21 +120,12 @@ func TestStreamEventsPollsThenNudge(t *testing.T) {
 	if err != nil || first.ExternalId != "comment:c1" {
 		t.Fatalf("first=%v err=%v", first, err)
 	}
-	// stream is now waiting on the hour-long interval; a webhook nudge wakes it
-	body := "{}"
-	if code := post(WebhookHandler("s", hub), sign("s", body), body); code != http.StatusOK {
-		t.Fatalf("webhook code %d", code)
-	}
-	second, err := stream.Recv()
-	if err != nil || second.ExternalId != "comment:c2" {
-		t.Fatalf("second=%v err=%v", second, err)
-	}
 }
 
 // newServer points the adapter at a fake Linear serving OAuth and GraphQL.
-func newServer(apiURL string, hub *Hub, now func() time.Time) *Server {
+func newServer(apiURL string, now func() time.Time) *Server {
 	oauth := &linear.OAuth{APIURL: apiURL, OAuthURL: "https://linear.example", ClientID: "cid", ClientSecret: "csecret", Now: now}
-	return New(oauth, hub, time.Hour)
+	return New(oauth, time.Hour)
 }
 
 func cred(token, org string) *pluginv1.Credential {
@@ -179,7 +168,7 @@ func (f *fakeLinear) server(t *testing.T) *Server {
 		}
 	}))
 	t.Cleanup(lin.Close)
-	srv := newServer(lin.URL, NewHub(), func() time.Time { return issued })
+	srv := newServer(lin.URL, func() time.Time { return issued })
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -328,7 +317,7 @@ func TestSetStatusUnauthorizedIsUnauthenticated(t *testing.T) {
 		http.Error(w, "expired", http.StatusUnauthorized)
 	}))
 	defer lin.Close()
-	srv := newServer(lin.URL, NewHub(), func() time.Time { return issued })
+	srv := newServer(lin.URL, func() time.Time { return issued })
 	defer srv.Close()
 	_, err := srv.SetStatus(context.Background(), &pluginv1.SetStatusRequest{TicketRef: "ORC-1", Status: "Done", Credential: cred("at-1", "org-1")})
 	if status.Code(err) != codes.Unauthenticated {

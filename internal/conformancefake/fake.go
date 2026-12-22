@@ -25,8 +25,10 @@ const (
 	Status        = "Done"
 	Organization  = "conformance-org"
 	WebhookSecret = "conformance-webhook-secret"
-	team          = "ORC"
-	commentID     = "conformance-comment"
+	// AppWebhookSecret is the app secret the adapter is configured with in the conformance build.
+	AppWebhookSecret = "conformance-app-webhook-secret"
+	team             = "ORC"
+	commentID        = "conformance-comment"
 )
 
 // Fake is the running stand-in; URL is the GraphQL endpoint.
@@ -53,12 +55,22 @@ func (f *Fake) Credential() []byte {
 // Webhook returns a comment webhook signed with WebhookSecret, stamped now:
 // the adapter accepts it for webhookTolerance (60s).
 func (f *Fake) Webhook() (secret string, body []byte, headers map[string]string) {
+	body, headers = signedComment(WebhookSecret)
+	return WebhookSecret, body, headers
+}
+
+// AppWebhook is the same webhook signed with AppWebhookSecret, for the app-wide way.
+func (f *Fake) AppWebhook() (body []byte, headers map[string]string) {
+	return signedComment(AppWebhookSecret)
+}
+
+func signedComment(secret string) (body []byte, headers map[string]string) {
 	now := time.Now()
 	body, _ = json.Marshal(map[string]any{"type": "Comment", "action": "create", "organizationId": Organization,
 		"createdAt": now, "webhookTimestamp": now.UnixMilli(), "data": map[string]string{"id": commentID}})
-	mac := hmac.New(sha256.New, []byte(WebhookSecret))
+	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(body)
-	return WebhookSecret, body, map[string]string{"linear-signature": hex.EncodeToString(mac.Sum(nil))}
+	return body, map[string]string{"linear-signature": hex.EncodeToString(mac.Sum(nil))}
 }
 
 // comment is the one event. It is created at the first read, a second ahead,

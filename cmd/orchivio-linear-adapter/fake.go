@@ -20,16 +20,20 @@ func init() {
 	}
 	fake := conformancefake.Start()
 	for name, value := range map[string]string{
-		"LINEAR_API_URL":                   fake.URL,
-		"LINEAR_CLIENT_ID":                 "conformance",
-		"LINEAR_CLIENT_SECRET_REF":         "env://LINEAR_CONFORMANCE_CLIENT_SECRET",
-		"LINEAR_CONFORMANCE_CLIENT_SECRET": "conformance",
+		"LINEAR_API_URL":                    fake.URL,
+		"LINEAR_CLIENT_ID":                  "conformance",
+		"LINEAR_CLIENT_SECRET_REF":          "env://LINEAR_CONFORMANCE_CLIENT_SECRET",
+		"LINEAR_CONFORMANCE_CLIENT_SECRET":  "conformance",
+		"LINEAR_WEBHOOK_SECRET_REF":         "env://LINEAR_CONFORMANCE_WEBHOOK_SECRET",
+		"LINEAR_CONFORMANCE_WEBHOOK_SECRET": conformancefake.AppWebhookSecret,
 	} {
 		_ = os.Setenv(name, value)
 	}
 	secret, body, headers := fake.Webhook()
+	appBody, appHeaders := fake.AppWebhook()
 	line, _ := json.Marshal(map[string]any{"addr": env("ORCHIVIO_GRPC_ADDR", defaultGRPCAddr), "kind": "tracker",
 		"credential": fake.Credential(), "ticket": conformancefake.Ticket, "status": conformancefake.Status, "expectEvent": true,
-		"webhookSecret": secret, "webhookBody": body, "webhookHeaders": headers})
+		"webhookSecret": secret, "webhookBody": body, "webhookHeaders": headers,
+		"appWebhookBody": appBody, "appWebhookHeaders": appHeaders})
 	fmt.Println(string(line))
 }

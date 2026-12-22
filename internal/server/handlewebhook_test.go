@@ -2,6 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -50,7 +53,7 @@ func hookServer(t *testing.T) *Server {
 		}
 	}))
 	t.Cleanup(lin.Close)
-	srv := newServer(lin.URL, NewHub(), func() time.Time { return hookNow })
+	srv := newServer(lin.URL, func() time.Time { return hookNow })
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -76,7 +79,6 @@ func TestLinearWebhookSignature(t *testing.T) {
 	cases := map[string]*pluginv1.HandleWebhookRequest{
 		"wrong secret": hookRequest("whsec", sign("other", valid), valid),
 		"not hex":      hookRequest("whsec", "zz", valid),
-		"no secret":    hookRequest("", sign("", valid), valid),
 		"stale":        hookRequest("whsec", sign("whsec", stale), stale),
 		"future":       hookRequest("whsec", sign("whsec", future), future),
 	}
@@ -129,7 +131,7 @@ func hookFake(t *testing.T, issue string, lookupStatus int) *Server {
 		}
 	}))
 	t.Cleanup(lin.Close)
-	srv := newServer(lin.URL, NewHub(), func() time.Time { return hookNow })
+	srv := newServer(lin.URL, func() time.Time { return hookNow })
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -236,7 +238,7 @@ func TestPollIntervalOverride(t *testing.T) {
 	}))
 	defer lin.Close()
 	// default interval is one hour: a second event within the timeout needs the 1 s override
-	srv := newServer(lin.URL, NewHub(), func() time.Time { return time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC) })
+	srv := newServer(lin.URL, func() time.Time { return time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC) })
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -251,5 +253,112 @@ func TestPollIntervalOverride(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatalf("no %s before timeout", want)
 		}
+	}
+}
+
+func sign(secret, body string) string {
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte(body))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+// appRequest is an app-wide delivery: no request secret; credential only in step 2.
+func appRequest(sig, body string, withCredential bool) *pluginv1.HandleWebhookRequest {
+	req := &pluginv1.HandleWebhookRequest{Body: []byte(body), Headers: map[string]string{"linear-signature": sig}}
+	if withCredential {
+		req.Credential = cred("at-1", "org-1")
+	}
+	return req
+}
+
+func appServer(t *testing.T, issue string) *Server {
+	srv := hookFake(t, issue, 0)
+	srv.WebhookSecret = "appsec"
+	return srv
+}
+
+func TestHandleWebhookAppStep1(t *testing.T) {
+	calls := 0
+	lin := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls++ }))
+	defer lin.Close()
+	srv := newServer(lin.URL, func() time.Time { return hookNow })
+	srv.WebhookSecret = "appsec"
+	body := hookBody("Comment", "create", hookNow, `{}`)
+
+	resp, err := srv.HandleWebhook(context.Background(), appRequest(sign("appsec", body), body, false))
+
+	if err != nil || resp.GetExternalId() != "org-1" || !resp.GetNeedsCredential() || len(resp.GetEvents()) != 0 || calls != 0 {
+		t.Fatalf("resp=%v err=%v linear calls=%d", resp, err, calls)
+	}
+}
+
+func TestHandleWebhookAppStep2(t *testing.T) {
+	body := hookBody("Comment", "create", hookNow, `{}`)
+	want, err := hookServer(t).HandleWebhook(context.Background(), hookRequest("whsec", sign("whsec", body), body))
+	if err != nil || len(want.GetEvents()) != 1 {
+		t.Fatalf("connection way: resp=%v err=%v", want, err)
+	}
+	srv := hookServer(t)
+	srv.WebhookSecret = "appsec"
+
+	got, err := srv.HandleWebhook(context.Background(), appRequest(sign("appsec", body), body, true))
+
+	if err != nil || got.GetNeedsCredential() || len(got.GetEvents()) != 1 || got.GetEvents()[0].ExternalId != want.GetEvents()[0].ExternalId {
+		t.Fatalf("got=%v want=%v err=%v", got, want, err)
+	}
+}
+
+// The undelegation-without-history logic runs the same in step 2.
+func TestHandleWebhookAppStep2UnassignWithoutHistory(t *testing.T) {
+	issue := `{"id":"i1","identifier":"ORC-1","createdAt":"` + hookNow.Add(-time.Minute).Format(time.RFC3339) + `","updatedAt":"` + hookNow.Add(-time.Second).Format(time.RFC3339) +
+		`","creator":{"id":"pm","email":"pm@x","name":"PM"},"team":{"key":"ORC"},"delegate":null,"history":{"nodes":[]}}`
+	body := hookBody("Issue", "update", hookNow, `{"delegateId":"bot"}`)
+
+	resp, err := appServer(t, issue).HandleWebhook(context.Background(), appRequest(sign("appsec", body), body, true))
+
+	if err != nil || len(resp.GetEvents()) != 1 || resp.GetEvents()[0].Kind != pluginv1.TrackerEvent_UNASSIGNED {
+		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+}
+
+func TestHandleWebhookAppStep2DelegateChangeFromOtherIsNoUnassign(t *testing.T) {
+	issue := `{"id":"i1","identifier":"ORC-1","createdAt":"` + hookNow.Add(-time.Minute).Format(time.RFC3339) + `","updatedAt":"` + hookNow.Add(-time.Second).Format(time.RFC3339) +
+		`","creator":{"id":"pm","email":"pm@x","name":"PM"},"team":{"key":"ORC"},"delegate":null,"history":{"nodes":[]}}`
+	body := hookBody("Issue", "update", hookNow, `{"delegateId":"other-agent"}`)
+
+	resp, err := appServer(t, issue).HandleWebhook(context.Background(), appRequest(sign("appsec", body), body, true))
+
+	if err != nil || len(resp.GetEvents()) != 0 {
+		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+}
+
+func TestHandleWebhookAppWrongSecret(t *testing.T) {
+	body := hookBody("Comment", "create", hookNow, `{}`)
+	for _, withCredential := range []bool{false, true} {
+		_, err := appServer(t, hookIssue).HandleWebhook(context.Background(), appRequest(sign("other", body), body, withCredential))
+		if status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("credential=%v: err=%v; want Unauthenticated", withCredential, err)
+		}
+	}
+}
+
+func TestHandleWebhookAppNoSecretConfigured(t *testing.T) {
+	body := hookBody("Comment", "create", hookNow, `{}`)
+
+	_, err := hookServer(t).HandleWebhook(context.Background(), appRequest(sign("appsec", body), body, false))
+
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("err=%v; want FailedPrecondition", err)
+	}
+}
+
+func TestHandleWebhookAppStaleTimestamp(t *testing.T) {
+	body := hookBody("Comment", "create", hookNow.Add(-61*time.Second), `{}`)
+
+	_, err := appServer(t, hookIssue).HandleWebhook(context.Background(), appRequest(sign("appsec", body), body, false))
+
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("err=%v; want Unauthenticated", err)
 	}
 }
