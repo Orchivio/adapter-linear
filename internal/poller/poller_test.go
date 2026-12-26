@@ -28,6 +28,9 @@ type fake struct {
 	sinces   []string
 	teams    []any
 	hasNext  bool
+	// unassigned answers the subscribers lookup (default []); failSubscribers makes it 500.
+	unassigned      string
+	failSubscribers bool
 }
 
 func (f *fake) client(t *testing.T) *linear.Client {
@@ -59,6 +62,16 @@ func (f *fake) client(t *testing.T) *linear.Client {
 			filtered, _ := json.Marshal(kept)
 			served = string(filtered)
 			w.Write([]byte(`{"data":{"comments":{"nodes":` + served + `,"pageInfo":{"hasNextPage":` + strconv.FormatBool(f.hasNext) + `,"endCursor":"e"}}}}`))
+		case strings.Contains(req.Query, "subscribers"):
+			if f.failSubscribers {
+				http.Error(w, "boom", 500)
+				return
+			}
+			nodes := f.unassigned
+			if nodes == "" {
+				nodes = `[]`
+			}
+			w.Write([]byte(`{"data":{"issues":{"nodes":` + nodes + `,"pageInfo":{"hasNextPage":false}}}}`))
 		case strings.Contains(req.Query, "issues("):
 			w.Write([]byte(`{"data":{"issues":{"nodes":` + f.issues + `,"pageInfo":{"hasNextPage":false}}}}`))
 		default:
@@ -181,7 +194,7 @@ func TestRunNudgeTriggersImmediatePoll(t *testing.T) {
 	got := make(chan *pluginv1.TrackerEvent)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go p.Run(ctx, f.client(t), org1, orc, nudge, func(ev *pluginv1.TrackerEvent) error { got <- ev; return nil })
+	go p.Run(ctx, f.client(t), org1, orc, 0, nudge, func(ev *pluginv1.TrackerEvent) error { got <- ev; return nil })
 	<-got // first poll
 	nudge <- struct{}{}
 	<-got // second poll only possible via nudge (interval = 1h)
@@ -191,7 +204,7 @@ func TestRunSendFailureRedeliversOnNextStream(t *testing.T) {
 	f := &fake{issues: `[]`, comments: `[` + comment("c1", "a", "u1", t0.Add(time.Minute)) + `,` + comment("c2", "b", "u1", t0.Add(2*time.Minute)) + `]`}
 	p := New(at(t0), time.Hour)
 	sent := 0
-	err := p.Run(context.Background(), f.client(t), org1, orc, nil, func(*pluginv1.TrackerEvent) error {
+	err := p.Run(context.Background(), f.client(t), org1, orc, 0, nil, func(*pluginv1.TrackerEvent) error {
 		sent++
 		if sent == 2 {
 			return context.Canceled
@@ -204,7 +217,7 @@ func TestRunSendFailureRedeliversOnNextStream(t *testing.T) {
 	var ids []string
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	p.Run(ctx, f.client(t), org1, orc, nil, func(ev *pluginv1.TrackerEvent) error {
+	p.Run(ctx, f.client(t), org1, orc, 0, nil, func(ev *pluginv1.TrackerEvent) error {
 		ids = append(ids, ev.ExternalId)
 		if len(ids) == 2 {
 			cancel()
@@ -367,5 +380,86 @@ func TestCursorsAreSeparatedPerWorkspace(t *testing.T) {
 	p.Poll(context.Background(), f.client(t), org1, res)
 	if want := t0.Add(10*time.Minute - overlap).Format(time.RFC3339Nano); f.sinces[2] != want {
 		t.Fatalf("org-1 since = %s, want %s", f.sinces[2], want)
+	}
+}
+
+func TestLinearUnassignEvent(t *testing.T) {
+	ended := t0.Add(2 * time.Second)
+	f := &fake{comments: `[]`, issues: `[]`, unassigned: `[{"id":"i1","identifier":"ORC-1","updatedAt":"` + ended.Format(time.RFC3339) + `","team":{"key":"ORC"},"assignee":{"id":"pm"},"history":{"nodes":[
+	 {"createdAt":"` + ended.Format(time.RFC3339) + `","actor":{"id":"pm","email":"pm@x","name":"PM"},"fromDelegate":{"id":"bot"},"toDelegate":null},
+	 {"createdAt":"` + t0.Add(time.Second).Format(time.RFC3339) + `","actor":{"id":"pm","email":"pm@x","name":"PM"},"toDelegate":{"id":"bot"}}]}}]`}
+	evs, err := New(at(t0), time.Hour).Poll(context.Background(), f.client(t), org1, orc)
+	if err != nil || len(evs) != 1 {
+		t.Fatalf("evs=%v err=%v", evs, err)
+	}
+	ev := evs[0]
+	if ev.Kind != pluginv1.TrackerEvent_UNASSIGNED || ev.TicketRef != "ORC-1" || ev.ProjectKey != "ORC" || ev.Actor.Email != "pm@x" ||
+		ev.ExternalId != "unassign:i1:"+ended.Format(time.RFC3339Nano) {
+		t.Fatalf("ev=%v", ev)
+	}
+}
+
+func TestPollAssigneeChangeWhileStillDelegatedIsNoUnassign(t *testing.T) {
+	f := &fake{comments: `[]`, issues: `[]`, unassigned: `[{"id":"i1","identifier":"ORC-1","updatedAt":"` + t0.Add(time.Minute).Format(time.RFC3339) + `","team":{"key":"ORC"},"delegate":{"id":"bot"},"history":{"nodes":[
+	 {"createdAt":"` + t0.Add(time.Second).Format(time.RFC3339) + `","actor":{"id":"pm","email":"pm@x","name":"PM"},"fromAssignee":{"id":"bot"},"toAssignee":{"id":"pm"}}]}}]`}
+	evs, _ := New(at(t0), time.Hour).Poll(context.Background(), f.client(t), org1, orc)
+	if len(evs) != 0 {
+		t.Fatalf("evs=%v", evs)
+	}
+}
+
+func TestPollUnassignLookupFailureKeepsAssignments(t *testing.T) {
+	f := &fake{comments: `[]`, failSubscribers: true, issues: `[` + assignedIssue("1", t0.Add(time.Minute)) + `]`}
+	evs, err := New(at(t0), time.Hour).Poll(context.Background(), f.client(t), org1, orc)
+	if err != nil || len(evs) != 1 || evs[0].Kind != pluginv1.TrackerEvent_ASSIGNED {
+		t.Fatalf("evs=%v err=%v", evs, err)
+	}
+}
+
+func TestPollUnassignByBotItselfIsSkipped(t *testing.T) {
+	f := &fake{comments: `[]`, issues: `[]`, unassigned: `[{"id":"i1","identifier":"ORC-1","updatedAt":"` + t0.Add(time.Minute).Format(time.RFC3339) + `","team":{"key":"ORC"},"history":{"nodes":[
+	 {"createdAt":"` + t0.Add(time.Second).Format(time.RFC3339) + `","actor":{"id":"bot","email":"bot@x","name":"Bot"},"fromDelegate":{"id":"bot"},"toDelegate":null}]}}]`}
+	evs, err := New(at(t0), time.Hour).Poll(context.Background(), f.client(t), org1, orc)
+	if err != nil || len(evs) != 0 {
+		t.Fatalf("evs=%v err=%v", evs, err)
+	}
+}
+
+// Linear folds the creator's changes shortly after creation into the creation:
+// an issue created delegated and undelegated minutes later has no history at all.
+func TestPollUndelegatedWithoutHistoryAfterCreatedDelegatedIsUnassign(t *testing.T) {
+	created, ended := t0.Add(time.Second), t0.Add(time.Minute)
+	f := &fake{comments: `[]`, issues: `[{"id":"i1","identifier":"RES-9","createdAt":"` + created.Format(time.RFC3339) + `","updatedAt":"` + created.Format(time.RFC3339) + `","team":{"key":"RES"},
+	 "creator":{"id":"pm","email":"pm@x","name":"PM"},"delegate":{"id":"bot"},"history":{"nodes":[]}}]`}
+	p := New(at(t0), time.Hour)
+	if evs, err := p.Poll(context.Background(), f.client(t), org1, []string{"RES"}); err != nil || len(evs) != 1 || evs[0].Kind != pluginv1.TrackerEvent_ASSIGNED {
+		t.Fatalf("first poll evs=%v err=%v", evs, err)
+	}
+	f.mu.Lock()
+	f.issues = `[]`
+	f.unassigned = `[{"id":"i1","identifier":"RES-9","createdAt":"` + created.Format(time.RFC3339) + `","updatedAt":"` + ended.Format(time.RFC3339) + `","team":{"key":"RES"},
+	 "creator":{"id":"pm","email":"pm@x","name":"PM"},"delegate":null,"history":{"nodes":[]}}]`
+	f.mu.Unlock()
+
+	evs, err := p.Poll(context.Background(), f.client(t), org1, []string{"RES"})
+	if err != nil || len(evs) != 1 {
+		t.Fatalf("evs=%v err=%v", evs, err)
+	}
+	if ev := evs[0]; ev.Kind != pluginv1.TrackerEvent_UNASSIGNED || ev.Actor.Email != "pm@x" || ev.ExternalId != "unassign:i1:"+ended.Format(time.RFC3339Nano) {
+		t.Fatalf("ev=%v", ev)
+	}
+	if again, _ := p.Poll(context.Background(), f.client(t), org1, []string{"RES"}); len(again) != 0 {
+		t.Fatalf("unassign emitted twice: %v", again)
+	}
+}
+
+// A subscribed issue the bot never held (e.g. only mentioned) yields no unassign.
+func TestPollSubscribedNeverHeldWithoutHistoryIsNoUnassign(t *testing.T) {
+	created := t0.Add(time.Second)
+	f := &fake{comments: `[]`, issues: `[]`, unassigned: `[{"id":"i1","identifier":"RES-9","createdAt":"` + created.Format(time.RFC3339) + `","updatedAt":"` + t0.Add(time.Minute).Format(time.RFC3339) + `","team":{"key":"RES"},
+	 "creator":{"id":"pm","email":"pm@x","name":"PM"},"delegate":null,"history":{"nodes":[]}}]`}
+	evs, err := New(at(t0), time.Hour).Poll(context.Background(), f.client(t), org1, []string{"RES"})
+	if err != nil || len(evs) != 0 {
+		t.Fatalf("evs=%v err=%v", evs, err)
 	}
 }

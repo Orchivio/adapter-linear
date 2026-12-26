@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -20,7 +19,10 @@ import (
 	"github.com/orchivio/adapter-linear/internal/server"
 )
 
-const shutdownTimeout = 10 * time.Second
+const (
+	shutdownTimeout = 10 * time.Second
+	defaultGRPCAddr = "127.0.0.1:7101"
+)
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
@@ -76,20 +78,17 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	hub := server.NewHub()
-	lis, err := net.Listen("tcp", env("ORCHIVIO_GRPC_ADDR", "127.0.0.1:7101"))
+	lis, err := net.Listen("tcp", env("ORCHIVIO_GRPC_ADDR", defaultGRPCAddr))
 	if err != nil {
 		return err
 	}
 	// ponytail: insecure gRPC, bind localhost; mTLS before remote workers.
 	grpcServer := grpc.NewServer()
-	adapter := server.New(oauth, hub, interval, webhookSecret != "")
+	adapter := server.New(oauth, interval)
+	adapter.WebhookSecret = webhookSecret
 	pluginv1.RegisterTrackerAdapterServer(grpcServer, adapter)
-	httpServer := &http.Server{Addr: env("ORCHIVIO_WEBHOOK_ADDR", ":7102"), Handler: server.WebhookHandler(webhookSecret, hub), ReadHeaderTimeout: 10 * time.Second}
-
-	errs := make(chan error, 2)
+	errs := make(chan error, 1)
 	go func() { errs <- grpcServer.Serve(lis) }()
-	go func() { errs <- httpServer.ListenAndServe() }()
 	slog.Info("linear adapter started", "webhooks", webhookSecret != "")
 
 	select {
@@ -97,14 +96,11 @@ func run() error {
 	case <-ctx.Done():
 	}
 	adapter.Close()
-	shutdown(grpcServer, httpServer)
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
-	}
+	shutdown(grpcServer)
 	return err
 }
 
-func shutdown(g *grpc.Server, h *http.Server) {
+func shutdown(g *grpc.Server) {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	done := make(chan struct{})
@@ -114,5 +110,4 @@ func shutdown(g *grpc.Server, h *http.Server) {
 	case <-ctx.Done():
 		g.Stop()
 	}
-	_ = h.Shutdown(ctx)
 }
