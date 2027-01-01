@@ -192,8 +192,7 @@ func TestRunNudgeTriggersImmediatePoll(t *testing.T) {
 	p := New(at(t0), time.Hour)
 	nudge := make(chan struct{}, 1)
 	got := make(chan *pluginv1.TrackerEvent)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	go p.Run(ctx, f.client(t), org1, orc, 0, nudge, func(ev *pluginv1.TrackerEvent) error { got <- ev; return nil })
 	<-got // first poll
 	nudge <- struct{}{}

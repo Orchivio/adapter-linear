@@ -241,7 +241,7 @@ type pageInfo struct {
 // paginate runs query up to maxPages times; field is the connection name.
 // truncated is true when the cap was hit while hasNextPage was still true.
 func paginate[T any](ctx context.Context, c *Client, query, field string, vars map[string]any) (all []T, truncated bool, err error) {
-	for page := 0; page < maxPages; page++ {
+	for range maxPages {
 		var d map[string]struct {
 			Nodes    []T      `json:"nodes"`
 			PageInfo pageInfo `json:"pageInfo"`
